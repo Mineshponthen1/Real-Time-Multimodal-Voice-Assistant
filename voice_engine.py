@@ -1,8 +1,8 @@
 import asyncio
-import json
 import math
 import struct
-import urllib.request
+
+from ollama import AsyncClient
 
 
 async def speech_to_text(audio_bytes, spoken_text="Hello, can you help me with a quick question?"):
@@ -21,37 +21,32 @@ async def speech_to_text(audio_bytes, spoken_text="Hello, can you help me with a
 
 async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost:11434"):
     """
-    Sends user_text to Ollama and yields the reply word by word.
+    Sends user_text to Ollama and yields the reply piece by piece, as the model writes it
+    (real streaming: each piece arrives while the model is still writing the rest).
     If Ollama is not running, falls back to a simple helpful message.
     """
-    payload = json.dumps({
-        "model": model,
-        "prompt": f"Reply in 1 or 2 short spoken sentences: {user_text}",
-        "stream": False,
-    }).encode("utf-8")
-
-    def _call_ollama():
-        req = urllib.request.Request(
-            f"{base_url}/api/generate",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data.get("response", "").strip()
-
+    client = AsyncClient(host=base_url, timeout=15.0)
+    got_any = False
     try:
-        reply = await asyncio.to_thread(_call_ollama)
-        if not reply:
-            reply = f"I heard you say: {user_text}"
+        stream = await client.generate(
+            model=model,
+            prompt=f"Reply in 1 or 2 short spoken sentences: {user_text}",
+            stream=True,                      # ❶ send each piece the moment it is written
+        )
+        async for part in stream:             # ❷ a new piece arrives…
+            piece = part.response
+            if piece:
+                got_any = True
+                yield piece                   # ❸ …and goes straight on to the rest of the pipeline
     except Exception:
-        reply = f"(Offline test mode) I heard you say: {user_text}"
+        if not got_any:
+            yield f"(Offline test mode) I heard you say: {user_text}"
+        else:
+            yield " (answer interrupted)"
+        return
 
-    for word in reply.split(" "):
-        if word:
-            yield word + " "
-            await asyncio.sleep(0.04)
+    if not got_any:
+        yield f"I heard you say: {user_text}"
 
 
 def text_to_audio_chunk(text, sample_rate=16000, duration_sec=0.12, freq_hz=440.0):
