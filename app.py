@@ -5,7 +5,7 @@ import time
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
-from voice_engine import ask_llm_stream, speech_to_text, text_to_audio_chunk
+from voice_engine import ask_llm_stream, speech_to_text, text_to_speech_stream
 
 app = FastAPI(title="Real-Time Multimodal Voice Assistant")
 
@@ -370,15 +370,15 @@ async def websocket_endpoint(websocket: WebSocket):
 
 
 async def _stream_audio_from_tokens(token_iter):
+    """Groups the model's words into phrases and turns each phrase into real speech
+    as soon as it is complete, while the model keeps writing the next one."""
     buffer = ""
     async for token in token_iter:
         buffer += token
-        if any(p in buffer for p in [".", "!", "?", ",", "\n"]) or len(buffer) >= 24:
-            chunk = text_to_audio_chunk(buffer)
-            if chunk:
+        if any(p in buffer for p in [".", "!", "?", ",", "\n"]) or len(buffer) >= 80:
+            async for chunk in text_to_speech_stream(buffer):
                 yield chunk
             buffer = ""
     if buffer.strip():
-        chunk = text_to_audio_chunk(buffer, freq_hz=523.25)
-        if chunk:
+        async for chunk in text_to_speech_stream(buffer):
             yield chunk

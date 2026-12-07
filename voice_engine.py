@@ -1,8 +1,17 @@
 import asyncio
 import math
+import os
 import struct
 
+from dotenv import load_dotenv
+from elevenlabs.client import AsyncElevenLabs
 from ollama import AsyncClient
+
+load_dotenv()  # reads ELEVENLABS_API_KEY (and optionally ELEVENLABS_VOICE_ID) from .env
+
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")  # "George"
+ELEVENLABS_MODEL = "eleven_flash_v2_5"  # ElevenLabs' lowest-latency model
+_tts_client = None
 
 
 async def speech_to_text(audio_bytes, spoken_text="Hello, can you help me with a quick question?"):
@@ -49,10 +58,49 @@ async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost
         yield f"I heard you say: {user_text}"
 
 
+def _tts():
+    """One ElevenLabs client for the whole app, so the connection is reused (no re-dialling per phrase)."""
+    global _tts_client
+    if _tts_client is None:
+        _tts_client = AsyncElevenLabs(api_key=os.getenv("ELEVENLABS_API_KEY"))
+    return _tts_client
+
+
+async def text_to_speech_stream(text):
+    """
+    Turns one phrase into real speech with ElevenLabs and yields 16 kHz, 16-bit PCM audio
+    pieces as they arrive (the format the browser page plays).
+    If ElevenLabs can't be used (no key, no internet, no credits left), it falls back to a
+    beep, so the conversation still completes instead of going silent.
+    """
+    if not text.strip():
+        return
+    leftover = b""
+    try:
+        if not os.getenv("ELEVENLABS_API_KEY"):
+            raise RuntimeError("ELEVENLABS_API_KEY is not set in .env")
+        async for chunk in _tts().text_to_speech.stream(
+            ELEVENLABS_VOICE_ID,
+            text=text,
+            model_id=ELEVENLABS_MODEL,
+            output_format="pcm_16000",
+        ):
+            if not chunk:
+                continue
+            data = leftover + chunk
+            cut = len(data) - (len(data) % 2)   # only send whole 16-bit samples (2 bytes each)
+            leftover = data[cut:]
+            if cut:
+                yield data[:cut]
+    except Exception as exc:
+        print(f"[TTS] ElevenLabs unavailable, using a beep instead: {exc}")
+        yield text_to_audio_chunk(text)
+
+
 def text_to_audio_chunk(text, sample_rate=16000, duration_sec=0.12, freq_hz=440.0):
     """
-    Creates a short 16-bit mono PCM audio burst (raw bytes) so the browser
-    can play audio chunks as text streams in.
+    Fallback only: creates a short 16-bit mono PCM beep (raw bytes), used when
+    ElevenLabs is unavailable so the browser still gets audio for each phrase.
     """
     if not text.strip():
         return b""
