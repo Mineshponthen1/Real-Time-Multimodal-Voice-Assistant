@@ -21,6 +21,25 @@ LATENCY_LOG = Path("logs") / "latency.jsonl"   # one line of numbers per turn (n
 VOICE_LEVEL = 500   # loudness (RMS of 16-bit samples) above which a 0.1 s piece counts as speech
 FIRST_PIECE_WORDS = 4   # Phase 2b: start speaking after this many words
 
+# Phase 3a: what to do when the model is slow or stops in the middle
+WAIT_BEFORE_FILLER_S = 1.5    # no first word yet -> say "One moment, please."
+GIVE_UP_FIRST_WORD_S = 10.0   # still no first word -> apologise and stop
+GIVE_UP_MID_ANSWER_S = 5.0    # words stopped coming in the middle -> apologise and stop
+FILLER_TEXT = "One moment, please."
+SORRY_NO_ANSWER = "Sorry, I'm having trouble answering right now. Please try again."
+SORRY_STALLED = "Sorry, I lost my train of thought. Please ask again."
+
+# Phase 3b: what to do when speech-to-text (Deepgram) fails
+ASR_TIMEOUT_S = 2.5          # you stopped talking this long ago, but no final text came back
+MIN_SPEECH_PIECES = 3        # at least 0.3 s of loud sound counts as speech (not a cough)
+SORRY_NOT_HEARD = "Sorry, I didn't catch that. Could you say it again?"
+SORRY_CANT_HEAR = "Sorry, I can't hear you right now. Please type your question instead."
+
+
+class SystemPhrase(str):
+    """A sentence the assistant says by itself (not written by the model), like
+    "One moment, please." It is spoken as its own piece and not counted as the answer."""
+
 
 def loudness(audio: bytes) -> float:
     """How loud a piece of 16-bit audio is (root mean square). Silence is close to 0."""
@@ -327,12 +346,17 @@ class DeepgramSession:
     Audio from the browser goes in; text comes back. When Deepgram says the speaker
     paused (speech_final), the whole sentence is handed to on_utterance."""
 
-    def __init__(self, out: Outbox, on_utterance):
+    def __init__(self, out: Outbox, on_utterance, on_problem):
         self.out = out
         self.on_utterance = on_utterance
+        self.on_problem = on_problem   # Phase 3b: called with a sentence to SAY when ASR fails
         self.conn = None
         self.reader = None
+        self.watchdog = None
         self.last_voice_at = None   # server clock: when the last loud audio piece arrived
+        self.loud_pieces = 0        # loud pieces since the last finished sentence
+        self.parts: list[str] = []  # confirmed pieces of the sentence so far
+        self.closing = False        # True when WE hang up (so it's not an error)
 
     async def start(self):
         key = os.getenv("DEEPGRAM_API_KEY")
@@ -340,13 +364,18 @@ class DeepgramSession:
             raise RuntimeError("DEEPGRAM_API_KEY is not set in .env")
         self.conn = await ws_connect(DEEPGRAM_URL, additional_headers={"Authorization": f"Token {key}"})
         self.reader = asyncio.create_task(self._read())
+        self.watchdog = asyncio.create_task(self._watch())
 
     async def send_audio(self, audio: bytes):
         if loudness(audio) > VOICE_LEVEL:
             self.last_voice_at = time.perf_counter()     # someone is speaking right now
+            self.loud_pieces += 1
         await self.conn.send(audio)
 
     async def stop(self):
+        self.closing = True
+        if self.watchdog:
+            self.watchdog.cancel()
         try:
             await self.conn.send(json.dumps({"type": "CloseStream"}))   # "that's all, please finish up"
             await asyncio.wait_for(self.reader, timeout=3.0)
@@ -356,12 +385,14 @@ class DeepgramSession:
             await self.conn.close()
 
     async def _read(self):
-        parts: list[str] = []   # confirmed pieces of the sentence so far
+        parts = self.parts   # confirmed pieces of the sentence so far (shared with the watchdog)
         try:
             async for message in self.conn:
                 data = json.loads(message)
                 if data.get("type") != "Results":
                     continue
+                if os.getenv("SIMULATE_FAULT") == "asr_timeout":
+                    continue   # Phase 3 fire drill: pretend Deepgram never answers
                 alternative = data["channel"]["alternatives"][0]
                 text = alternative["transcript"]
                 if data.get("is_final") and text:
@@ -371,7 +402,8 @@ class DeepgramSession:
                     await self.out.send_json({"type": "transcript", "text": live, "is_final": False})
                 if data.get("speech_final") and parts:
                     utterance = " ".join(parts)
-                    parts = []
+                    parts.clear()
+                    self.loud_pieces = 0
                     # ASR latency, measured on ONE clock (the server's): from the moment the last
                     # loud audio piece arrived (the speaker went quiet) to Deepgram's final text.
                     # It includes the deliberate 300 ms pause Deepgram waits for.
@@ -382,22 +414,60 @@ class DeepgramSession:
                     await self.on_utterance(utterance, asr_ms, speech_end)
         except Exception as exc:
             print(f"[ASR] Deepgram connection ended: {exc}")
+        if self.watchdog:
+            self.watchdog.cancel()   # no line, so nothing left to watch
+        if not self.closing:
+            # The line dropped while the mic was on: SAY so, don't just show a note.
+            print("[Resilience] Speech-to-text connection lost: telling the user.")
             await self.out.send_json({"type": "notice", "text": "Speech-to-text stopped. Use Send Text, or restart the mic."})
+            await self.on_problem(SORRY_CANT_HEAR, "asr_connection_lost")
+
+    async def _watch(self):
+        """Phase 3b watchdog: you spoke, then went quiet, but Deepgram never said
+        'sentence finished'. Don't wait forever: use what we have, or ask again."""
+        while True:
+            await asyncio.sleep(0.25)
+            if self.loud_pieces < MIN_SPEECH_PIECES or self.last_voice_at is None:
+                continue   # nobody has really spoken yet
+            quiet_for = time.perf_counter() - self.last_voice_at
+            if quiet_for < ASR_TIMEOUT_S:
+                continue   # still talking, or Deepgram still has time
+            self.loud_pieces = 0
+            if self.parts:
+                # Deepgram confirmed some words but never closed the sentence: answer those.
+                utterance = " ".join(self.parts)
+                self.parts.clear()
+                print(f"[Resilience] ASR timed out: answering the words we have.")
+                await self.out.send_json({"type": "transcript", "text": utterance, "is_final": True})
+                await self.on_utterance(utterance, round(quiet_for * 1000, 1), self.last_voice_at,
+                                        events=["asr_timeout_used_partial"])
+            else:
+                print("[Resilience] ASR timed out with no words: asking the user to repeat.")
+                await self.on_problem(SORRY_NOT_HEARD, "asr_timeout_no_words")
 
 
-async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
+async def say_only(out: Outbox, sentence: str, event: str):
+    """Phase 3b: the assistant says one sentence by itself (no model), e.g. after an
+    ASR problem, and the problem is written to the log (no speech text, just its name)."""
+    await out.send_json({"type": "assistant_token", "text": sentence})
+    async for chunk in text_to_speech_stream(sentence):
+        await out.send_bytes(chunk)
+    try:
+        LATENCY_LOG.parent.mkdir(exist_ok=True)
+        with LATENCY_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "input": "voice", "events": [event]}) + "\n")
+    except OSError as exc:
+        print(f"[Latency] could not write log: {exc}")
+    await out.send_json({"type": "status", "value": "Idle"})
+    await out.send_json({"type": "done"})
+
+
+async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float, events=None):
     """One answer: the model writes (streamed), the voice speaks each phrase (streamed),
     and every stage is timed. Returns the turn, so it can be replayed."""
-    first_token_event = asyncio.Event()
-
-    async def slow_ttft_notifier():
-        try:
-            await asyncio.wait_for(first_token_event.wait(), timeout=1.5)
-        except asyncio.TimeoutError:
-            await out.send_json({"type": "status", "value": "Still thinking (model warming/slow)..."})
-
     await out.send_json({"type": "status", "value": "Thinking & Speaking..."})
-    notifier_task = asyncio.create_task(slow_ttft_notifier())
+    events: list[str] = list(events or [])   # Phase 3: what went wrong in this turn, if anything
 
     llm_start = time.perf_counter()
     llm_ttft_ms = None
@@ -413,7 +483,6 @@ async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
             async for token in ask_llm_stream(transcript):
                 if llm_ttft_ms is None:
                     llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000, 1)
-                    first_token_event.set()
                 collected_tokens.append(token)
                 await out.send_json({"type": "assistant_token", "text": token})
                 await token_queue.put(token)
@@ -422,14 +491,47 @@ async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
             collected_tokens.append(err_msg)
             await out.send_json({"type": "assistant_token", "text": err_msg})
         finally:
-            first_token_event.set()
             await token_queue.put(None)
 
+    async def say_ourselves(text):
+        """Show a sentence the assistant says by itself, and hand it to the voice."""
+        collected_tokens.append(" " + text + " ")
+        await out.send_json({"type": "assistant_token", "text": " " + text + " "})
+        return SystemPhrase(text)
+
     async def queue_consumer():
+        """Passes the model's words on, but acts like a watchdog: if the words
+        stop coming, the assistant SAYS something instead of going silent."""
+        got_first_word = False
+        filler_said = False
         while True:
-            item = await token_queue.get()
+            if got_first_word:
+                wait = GIVE_UP_MID_ANSWER_S
+            elif not filler_said:
+                wait = WAIT_BEFORE_FILLER_S
+            else:
+                wait = GIVE_UP_FIRST_WORD_S - WAIT_BEFORE_FILLER_S
+            try:
+                item = await asyncio.wait_for(token_queue.get(), timeout=wait)
+            except asyncio.TimeoutError:
+                if not got_first_word and not filler_said:
+                    # Slow start: acknowledge the delay, then keep waiting.
+                    filler_said = True
+                    events.append("slow_start")
+                    print("[Resilience] Model slow to start: saying a filler.")
+                    await out.send_json({"type": "status", "value": "Still thinking..."})
+                    yield await say_ourselves(FILLER_TEXT)
+                    continue
+                # Gave up: the model never started, or stopped in the middle.
+                event = "stalled_mid_answer" if got_first_word else "no_answer"
+                events.append(event)
+                print(f"[Resilience] Model {event.replace('_', ' ')}: apologising and stopping.")
+                producer_task.cancel()
+                yield await say_ourselves(SORRY_STALLED if got_first_word else SORRY_NO_ANSWER)
+                break
             if item is None:
                 break
+            got_first_word = True
             yield item
 
     producer_task = asyncio.create_task(llm_producer())
@@ -438,8 +540,10 @@ async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
             first_sound_at = time.perf_counter()
         collected_audio.append(audio_chunk)
         await out.send_bytes(audio_chunk)
-    await producer_task
-    await notifier_task
+    try:
+        await producer_task
+    except asyncio.CancelledError:
+        pass   # we stopped it on purpose (Phase 3a)
 
     def ms(a, b):
         return round((b - a) * 1000, 1) if a is not None and b is not None else None
@@ -449,17 +553,18 @@ async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
         "asr_ms": asr_ms,                                                     # you stop talking -> final text
         "llm_ttft_ms": llm_ttft_ms,                                           # text in -> model's first word
         "first_phrase_ms": ms(llm_start, voice_timing.get("first_phrase_sent")),  # text in -> first phrase complete
-        "tts_ttfb_ms": ms(voice_timing.get("first_phrase_sent"), first_sound_at),  # phrase sent to ElevenLabs -> its first audio
+        "tts_ttfb_ms": ms(voice_timing.get("first_phrase_sent"), voice_timing.get("first_answer_audio")),  # phrase sent to ElevenLabs -> its first audio
         # What the user experiences:
         "first_sound_ms": ms(turn_start, first_sound_at),                     # you stop talking -> first sound sent
         "turn_complete_ms": ms(turn_start, time.perf_counter()),              # ... -> whole answer sent
     }
-    print(f"[Latency] {metrics}")
+    print(f"[Latency] {metrics}" + (f"  events: {events}" if events else ""))
     try:
         LATENCY_LOG.parent.mkdir(exist_ok=True)
         with LATENCY_LOG.open("a", encoding="utf-8") as f:   # numbers only, never what was said
             f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                "input": "typed" if asr_ms is None else "voice", **metrics}) + "\n")
+                                "input": "typed" if asr_ms is None else "voice",
+                                "events": events, **metrics}) + "\n")
     except OSError as exc:
         print(f"[Latency] could not write log: {exc}")
     await out.send_json({"type": "latency", "metrics": metrics})
@@ -479,17 +584,24 @@ async def websocket_endpoint(websocket: WebSocket):
     def busy() -> bool:
         return turn_task is not None and not turn_task.done()
 
-    async def answer(transcript: str, asr_ms, turn_start: float):
+    async def answer(transcript: str, asr_ms, turn_start: float, events=None):
         nonlocal last_turn
-        last_turn = await run_turn(out, transcript, asr_ms, turn_start)
+        last_turn = await run_turn(out, transcript, asr_ms, turn_start, events)
 
-    async def on_utterance(utterance: str, asr_ms, speech_end: float):
+    async def on_utterance(utterance: str, asr_ms, speech_end: float, events=None):
         nonlocal turn_task
         if busy():
             # The assistant is still answering (it may even be hearing its own voice): ignore.
             await out.send_json({"type": "notice", "text": f"Still answering, ignored: {utterance}"})
             return
-        turn_task = asyncio.create_task(answer(utterance, asr_ms, speech_end))
+        turn_task = asyncio.create_task(answer(utterance, asr_ms, speech_end, events))
+
+    async def on_problem(sentence: str, event: str):
+        """Phase 3b: speech-to-text failed, so the assistant SAYS what happened."""
+        nonlocal turn_task
+        if busy():
+            return
+        turn_task = asyncio.create_task(say_only(out, sentence, event))
 
     try:
         while True:
@@ -508,7 +620,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
             if msg_type == "mic_start":
                 if deepgram is None:
-                    deepgram = DeepgramSession(out, on_utterance)
+                    deepgram = DeepgramSession(out, on_utterance, on_problem)
                     try:
                         await deepgram.start()
                         await out.send_json({"type": "status", "value": "Listening (Deepgram)..."})
@@ -516,6 +628,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         deepgram = None
                         print(f"[ASR] Could not connect to Deepgram: {exc}")
                         await out.send_json({"type": "notice", "text": "Speech-to-text is unavailable right now. Use Send Text instead."})
+                        await on_problem(SORRY_CANT_HEAR, "asr_unavailable")
                 continue
 
             if msg_type == "mic_stop":
@@ -565,13 +678,26 @@ async def _stream_audio_from_tokens(token_iter, timing: dict):
     buffer = ""
 
     async def speak(text):
-        timing.setdefault("first_phrase_sent", time.perf_counter())
+        is_answer = not isinstance(text, SystemPhrase)   # fillers/apologies are not the answer
+        if is_answer:
+            timing.setdefault("first_phrase_sent", time.perf_counter())
         async for chunk in text_to_speech_stream(text):
+            if is_answer:
+                timing.setdefault("first_answer_audio", time.perf_counter())
             yield chunk
 
     first_piece_done = False   # Phase 2b: the very first piece is sent early
 
     async for token in token_iter:
+        if isinstance(token, SystemPhrase):
+            # Say whatever is waiting first, then the assistant's own sentence.
+            if buffer.strip():
+                async for chunk in speak(buffer):
+                    yield chunk
+                buffer = ""
+            async for chunk in speak(token):
+                yield chunk
+            continue
         buffer += token
         if any(p in buffer for p in [".", "!", "?", ",", "\n"]) or len(buffer) >= 80:
             async for chunk in speak(buffer):

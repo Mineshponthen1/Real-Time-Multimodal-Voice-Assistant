@@ -31,6 +31,14 @@ async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost
     """
     client = AsyncClient(host=base_url, timeout=15.0)
     got_any = False
+    pieces_sent = 0
+    # Phase 3 "fire drill": make the model slow or stuck on purpose, to test resilience.
+    # Normal use: SIMULATE_FAULT is not set, and nothing here happens.
+    fault = os.getenv("SIMULATE_FAULT", "")
+    if fault == "slow_llm":
+        await asyncio.sleep(4)            # model takes 4 s before its first word
+    elif fault == "dead_llm":
+        await asyncio.sleep(3600)         # model never answers
     try:
         stream = await client.generate(
             model=model,
@@ -43,6 +51,9 @@ async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost
             if piece:
                 got_any = True
                 yield piece                   # ❸ …and goes straight on to the rest of the pipeline
+                pieces_sent += 1
+                if fault == "llm_hang" and pieces_sent >= 8:
+                    await asyncio.sleep(3600)  # model freezes in the middle of its answer
     except Exception:
         if not got_any:
             yield f"(Offline test mode) I heard you say: {user_text}"

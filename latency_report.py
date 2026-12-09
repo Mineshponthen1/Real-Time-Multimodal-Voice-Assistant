@@ -8,7 +8,8 @@ Prints a Markdown table you can paste into the README.
 - median = the typical turn (half the turns were faster, half slower)
 - p90    = a slow turn (9 out of 10 turns were at least this fast)
 Cold starts are skipped: turns where the model took over 2 s to write its first word
-(it was still loading into memory). They are counted and reported separately.
+(it was still loading into memory). Turns where something went wrong (Phase 3 events)
+are skipped too. Both are counted and reported separately.
 """
 import json
 import statistics
@@ -50,13 +51,15 @@ def main():
             turns.append(row)
 
     cold = [t for t in turns if (t.get("llm_ttft_ms") or 0) > COLD_START_MS]
-    turns = [t for t in turns if t not in cold]
+    trouble = [t for t in turns if t.get("events") and t not in cold]   # Phase 3 drills/failures
+    turns = [t for t in turns if t not in cold and t not in trouble]
     if not turns:
         print("No voice turns found for that time range.")
         return
 
     print(f"Voice turns measured: {len(turns)} (from {turns[0]['time']} to {turns[-1]['time']})")
-    print(f"Cold starts skipped: {len(cold)}\n")
+    print(f"Cold starts skipped: {len(cold)}")
+    print(f"Turns with problems skipped (slow start, stalled, no answer): {len(trouble)}\n")
     print("| Stage | Median | p90 | Target | Met? |")
     print("|---|---|---|---|---|")
     for key, label, target in STAGES:
