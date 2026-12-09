@@ -12,12 +12,12 @@ Project 5 of my 2026 Applied AI portfolio roadmap. The focus is **real-time syst
 
 ```mermaid
 flowchart LR
-    A[🎤 Browser mic<br/>16 kHz audio, 0.1 s pieces] -->|WebSocket| B[FastAPI server]
+    A[🎤 React client mic<br/>16 kHz audio, 0.1 s pieces] -->|WebSocket| B[FastAPI server]
     B -->|live audio| C[Deepgram Nova-3<br/>streaming speech-to-text]
     C -->|final sentence| D[Ollama llama3.2<br/>streams words]
     D -->|first 4 words, then phrase by phrase| E[ElevenLabs Flash<br/>streams audio]
     E -->|PCM audio| B
-    B -->|WebSocket| F[🔊 Browser<br/>Web Audio playback + live transcript]
+    B -->|WebSocket| F[🔊 React client<br/>Web Audio playback, live transcript,<br/>speaking indicator]
 ```
 
 | Stage | Tool | How it streams |
@@ -25,7 +25,7 @@ flowchart LR
 | Speech-to-text (ASR) | Deepgram Nova-3, live WebSocket | Live transcript while you speak; final text after a 300 ms pause |
 | Language model | Ollama `llama3.2` (local) | Words are passed on the moment they are written |
 | Text-to-speech (TTS) | ElevenLabs `eleven_flash_v2_5`, 16 kHz PCM | Each phrase is spoken while the model writes the next one |
-| Client | Browser (HTML + JavaScript, AudioWorklet, Web Audio API) | Mic capture, live transcript, gapless audio playback |
+| Client | React + Vite (AudioWorklet mic capture, Web Audio API playback) | Live transcript, speaking indicator, latency cards, gapless audio |
 
 **Design choices**
 - **Half-duplex:** the mic sends silence while the assistant speaks (plus 0.6 s for room echo), so it never hears itself.
@@ -143,15 +143,24 @@ DEEPGRAM_API_KEY=...
 ELEVENLABS_API_KEY=...
 ```
 
-Start the server and open http://localhost:8000:
+Start the server (terminal 1):
 ```bash
 python -m uvicorn app:app --reload
 ```
-Click **Speak with Mic**, ask a question, and pause. Or type and click **Send Text**.
+Start the React client (terminal 2, needs Node.js 20+):
+```bash
+cd client
+npm install
+npm run dev
+```
+Open http://localhost:5173, click **🎤 Speak**, ask a question, and pause. Or type and click **Send**.
+
+*(A simple built-in page is also served at http://localhost:8000 for quick tests.)*
 
 | File | What it is |
 |---|---|
-| `app.py` | Server: WebSocket, Deepgram session, turn pipeline, timings, fallbacks, browser page |
+| `client/` | React client: `useVoiceAssistant.js` (connection, mic, playback) and `App.jsx` (screen) |
+| `app.py` | Server: WebSocket, Deepgram session, turn pipeline, timings, fallbacks, simple test page |
 | `voice_engine.py` | Model streaming (Ollama) and voice streaming (ElevenLabs), with fallbacks |
 | `latency_report.py` | Latency budget table from `logs/latency.jsonl` |
 | `replay.py` | Replay a recording through the full pipeline and compare runs |
@@ -167,4 +176,4 @@ Click **Speak with Mic**, ask a question, and pause. Or type and click **Send Te
 - **Half-duplex:** you can't interrupt the assistant while it speaks (no barge-in).
 - **Mishearings:** Deepgram sometimes changes words (*"the"* → *"your"*); the model then answers the misheard question.
 - **Cloud credits:** ElevenLabs and Deepgram use paid credits. When ElevenLabs credits ran out during testing, the assistant fell back to beeps (as designed).
-- **Client:** the client is plain HTML/JavaScript inside `app.py`. The roadmap's React client is the next step.
+- **Answers vary in normal use.** The same question can get differently worded answers (the model samples). Replay mode turns this off (temperature 0, fixed seed) for debugging.
