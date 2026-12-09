@@ -1,11 +1,24 @@
 import asyncio
 import json
+import os
 import time
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
+from dotenv import load_dotenv
+from websockets.asyncio.client import connect as ws_connect
+
 from voice_engine import ask_llm_stream, speech_to_text, text_to_speech_stream
+
+load_dotenv()  # reads DEEPGRAM_API_KEY from .env
+
+DEEPGRAM_URL = (
+    "wss://api.deepgram.com/v1/listen"
+    "?model=nova-3&language=en&smart_format=true"
+    "&encoding=linear16&sample_rate=16000&channels=1"   # raw 16 kHz microphone audio from the browser
+    "&interim_results=true&endpointing=300"             # 300 ms of silence = "the speaker finished"
+)
 
 app = FastAPI(title="Real-Time Multimodal Voice Assistant")
 
@@ -241,132 +254,256 @@ async def fake_audio_frames(count=4):
         await asyncio.sleep(0.02)
 
 
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    last_turn: dict | None = None
+class Outbox:
+    """Several tasks talk to the browser at once (Deepgram's transcripts, the model's words, the voice).
+    This makes them take turns, so two messages never get mixed up on the line."""
+
+    def __init__(self, websocket: WebSocket):
+        self.websocket = websocket
+        self.lock = asyncio.Lock()
+
+    async def send_json(self, data):
+        async with self.lock:
+            await self.websocket.send_json(data)
+
+    async def send_bytes(self, data):
+        async with self.lock:
+            await self.websocket.send_bytes(data)
+
+
+class DeepgramSession:
+    """One live phone line to Deepgram while the microphone is on.
+    Audio from the browser goes in; text comes back. When Deepgram says the speaker
+    paused (speech_final), the whole sentence is handed to on_utterance."""
+
+    def __init__(self, out: Outbox, on_utterance):
+        self.out = out
+        self.on_utterance = on_utterance
+        self.conn = None
+        self.reader = None
+        self.first_audio_at = None
+
+    async def start(self):
+        key = os.getenv("DEEPGRAM_API_KEY")
+        if not key:
+            raise RuntimeError("DEEPGRAM_API_KEY is not set in .env")
+        self.conn = await ws_connect(DEEPGRAM_URL, additional_headers={"Authorization": f"Token {key}"})
+        self.reader = asyncio.create_task(self._read())
+
+    async def send_audio(self, audio: bytes):
+        if self.first_audio_at is None:
+            self.first_audio_at = time.perf_counter()   # Deepgram's clock starts at our first audio
+        await self.conn.send(audio)
+
+    async def stop(self):
+        try:
+            await self.conn.send(json.dumps({"type": "CloseStream"}))   # "that's all, please finish up"
+            await asyncio.wait_for(self.reader, timeout=3.0)
+        except Exception:
+            pass
+        finally:
+            await self.conn.close()
+
+    async def _read(self):
+        parts: list[str] = []   # confirmed pieces of the sentence so far
+        last_word_end = None    # when the last confirmed word ended (seconds since our first audio)
+        try:
+            async for message in self.conn:
+                data = json.loads(message)
+                if data.get("type") != "Results":
+                    continue
+                alternative = data["channel"]["alternatives"][0]
+                text = alternative["transcript"]
+                if data.get("is_final") and text:
+                    parts.append(text)
+                    words = alternative.get("words") or []
+                    if words:
+                        last_word_end = words[-1]["end"]
+                live = " ".join(parts + ([] if data.get("is_final") else [text])).strip()
+                if live:
+                    await self.out.send_json({"type": "transcript", "text": live, "is_final": False})
+                if data.get("speech_final") and parts:
+                    utterance = " ".join(parts)
+                    parts = []
+                    # ASR latency = time from the end of the LAST SPOKEN WORD to Deepgram's final answer
+                    # (it includes the deliberate 300 ms pause Deepgram waits for).
+                    # Not the end of the audio segment: that includes the silence after the words.
+                    end_in_audio = last_word_end if last_word_end is not None else data["start"] + data["duration"]
+                    speech_end = self.first_audio_at + end_in_audio
+                    last_word_end = None
+                    asr_ms = round(max(0.0, time.perf_counter() - speech_end) * 1000, 1)
+                    await self.out.send_json({"type": "transcript", "text": utterance, "is_final": True})
+                    await self.on_utterance(utterance, asr_ms, speech_end)
+        except Exception as exc:
+            print(f"[ASR] Deepgram connection ended: {exc}")
+            await self.out.send_json({"type": "notice", "text": "Speech-to-text stopped. Use Send Text, or restart the mic."})
+
+
+async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
+    """One answer: the model writes (streamed), the voice speaks each phrase (streamed),
+    and every stage is timed. Returns the turn, so it can be replayed."""
     first_token_event = asyncio.Event()
 
     async def slow_ttft_notifier():
         try:
             await asyncio.wait_for(first_token_event.wait(), timeout=1.5)
         except asyncio.TimeoutError:
-            await websocket.send_json({"type": "status", "value": "Still thinking (model warming/slow)..."})
+            await out.send_json({"type": "status", "value": "Still thinking (model warming/slow)..."})
+
+    await out.send_json({"type": "status", "value": "Thinking & Speaking..."})
+    notifier_task = asyncio.create_task(slow_ttft_notifier())
+
+    llm_start = time.perf_counter()
+    llm_ttft_ms = None
+    tts_ttfb_ms = None
+    collected_tokens: list[str] = []
+    collected_audio: list[bytes] = []
+    token_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def llm_producer():
+        nonlocal llm_ttft_ms
+        try:
+            async for token in ask_llm_stream(transcript):
+                if llm_ttft_ms is None:
+                    llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000, 1)
+                    first_token_event.set()
+                collected_tokens.append(token)
+                await out.send_json({"type": "assistant_token", "text": token})
+                await token_queue.put(token)
+        except Exception as exc:
+            err_msg = f" [LLM Error: {exc}] "
+            collected_tokens.append(err_msg)
+            await out.send_json({"type": "assistant_token", "text": err_msg})
+        finally:
+            first_token_event.set()
+            await token_queue.put(None)
+
+    async def queue_consumer():
+        while True:
+            item = await token_queue.get()
+            if item is None:
+                break
+            yield item
+
+    producer_task = asyncio.create_task(llm_producer())
+    async for audio_chunk in _stream_audio_from_tokens(queue_consumer()):
+        if tts_ttfb_ms is None:
+            tts_ttfb_ms = round((time.perf_counter() - llm_start) * 1000, 1)
+        collected_audio.append(audio_chunk)
+        await out.send_bytes(audio_chunk)
+    await producer_task
+    await notifier_task
+
+    total_ms = round((time.perf_counter() - turn_start) * 1000, 1)
+    metrics = {
+        "asr_ms": asr_ms,
+        "llm_ttft_ms": llm_ttft_ms if llm_ttft_ms is not None else 0.0,
+        "tts_ttfb_ms": tts_ttfb_ms if tts_ttfb_ms is not None else 0.0,
+        "total_ms": total_ms,
+    }
+    print(f"[Latency] {metrics}")
+    await out.send_json({"type": "latency", "metrics": metrics})
+    await out.send_json({"type": "status", "value": "Idle"})
+    await out.send_json({"type": "done"})
+    return {"transcript": transcript, "tokens": collected_tokens, "audio_chunks": collected_audio}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    out = Outbox(websocket)
+    last_turn: dict | None = None
+    turn_task: asyncio.Task | None = None
+    deepgram: DeepgramSession | None = None
+
+    def busy() -> bool:
+        return turn_task is not None and not turn_task.done()
+
+    async def answer(transcript: str, asr_ms, turn_start: float):
+        nonlocal last_turn
+        last_turn = await run_turn(out, transcript, asr_ms, turn_start)
+
+    async def on_utterance(utterance: str, asr_ms, speech_end: float):
+        nonlocal turn_task
+        if busy():
+            # The assistant is still answering (it may even be hearing its own voice): ignore.
+            await out.send_json({"type": "notice", "text": f"Still answering, ignored: {utterance}"})
+            return
+        turn_task = asyncio.create_task(answer(utterance, asr_ms, speech_end))
 
     try:
         while True:
-            raw = await websocket.receive_text()
-            data = json.loads(raw)
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+
+            # 🎤 Microphone sound (binary): pass it straight on to Deepgram
+            if message.get("bytes") is not None:
+                if deepgram is not None:
+                    await deepgram.send_audio(message["bytes"])
+                continue
+
+            data = json.loads(message.get("text") or "{}")
             msg_type = data.get("type")
+
+            if msg_type == "mic_start":
+                if deepgram is None:
+                    deepgram = DeepgramSession(out, on_utterance)
+                    try:
+                        await deepgram.start()
+                        await out.send_json({"type": "status", "value": "Listening (Deepgram)..."})
+                    except Exception as exc:
+                        deepgram = None
+                        print(f"[ASR] Could not connect to Deepgram: {exc}")
+                        await out.send_json({"type": "notice", "text": "Speech-to-text is unavailable right now. Use Send Text instead."})
+                continue
+
+            if msg_type == "mic_stop":
+                if deepgram is not None:
+                    await deepgram.stop()
+                    deepgram = None
+                if not busy():
+                    await out.send_json({"type": "status", "value": "Idle"})
+                continue
 
             if msg_type == "replay_last_turn":
                 if not last_turn:
-                    await websocket.send_json({"type": "notice", "text": "No previous turn to replay yet."})
+                    await out.send_json({"type": "notice", "text": "No previous turn to replay yet."})
                     continue
-
-                await websocket.send_json({"type": "status", "value": "Replaying last turn..."})
-                await websocket.send_json({
-                    "type": "transcript",
-                    "text": last_turn["transcript"],
-                    "is_final": True,
-                })
+                await out.send_json({"type": "status", "value": "Replaying last turn..."})
+                await out.send_json({"type": "transcript", "text": last_turn["transcript"], "is_final": True})
                 for token in last_turn["tokens"]:
-                    await websocket.send_json({"type": "assistant_token", "text": token})
+                    await out.send_json({"type": "assistant_token", "text": token})
                     await asyncio.sleep(0.02)
                 for chunk in last_turn["audio_chunks"]:
-                    await websocket.send_bytes(chunk)
-                await websocket.send_json({"type": "notice", "text": "Replayed cached turn without calling LLM."})
-                await websocket.send_json({"type": "status", "value": "Idle"})
-                await websocket.send_json({"type": "done"})
+                    await out.send_bytes(chunk)
+                await out.send_json({"type": "notice", "text": "Replayed cached turn without calling LLM."})
+                await out.send_json({"type": "status", "value": "Idle"})
+                await out.send_json({"type": "done"})
                 continue
 
-            if msg_type == "voice_turn":
+            if msg_type == "voice_turn":   # typed text (the "Send Text" button)
+                if busy():
+                    await out.send_json({"type": "notice", "text": "Still answering the last question."})
+                    continue
                 turn_start = time.perf_counter()
                 spoken_text = data.get("text", "Hello!")
-
-                # 1. ASR step
-                await websocket.send_json({"type": "status", "value": "Listening / Transcribing..."})
+                await out.send_json({"type": "status", "value": "Listening / Transcribing..."})
                 asr_start = time.perf_counter()
                 final_transcript = spoken_text
-                async for transcript_text, is_final in speech_to_text(
-                    fake_audio_frames(), spoken_text=spoken_text
-                ):
-                    await websocket.send_json({
-                        "type": "transcript",
-                        "text": transcript_text,
-                        "is_final": is_final,
-                    })
+                async for transcript_text, is_final in speech_to_text(fake_audio_frames(), spoken_text=spoken_text):
+                    await out.send_json({"type": "transcript", "text": transcript_text, "is_final": is_final})
                     if is_final:
                         final_transcript = transcript_text
                 asr_ms = round((time.perf_counter() - asr_start) * 1000, 1)
-
-                # 2. LLM + TTS streaming step with slow-TTFT notification
-                await websocket.send_json({"type": "status", "value": "Thinking & Speaking..."})
-                first_token_event.clear()
-                notifier_task = asyncio.create_task(slow_ttft_notifier())
-
-                llm_start = time.perf_counter()
-                llm_ttft_ms = None
-                tts_ttfb_ms = None
-                collected_tokens: list[str] = []
-                collected_audio: list[bytes] = []
-
-                token_queue: asyncio.Queue[str | None] = asyncio.Queue()
-
-                async def llm_producer():
-                    nonlocal llm_ttft_ms
-                    try:
-                        async for token in ask_llm_stream(final_transcript):
-                            if llm_ttft_ms is None:
-                                llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000, 1)
-                                first_token_event.set()
-                            collected_tokens.append(token)
-                            await websocket.send_json({"type": "assistant_token", "text": token})
-                            await token_queue.put(token)
-                    except Exception as exc:
-                        err_msg = f" [LLM Error: {exc}] "
-                        collected_tokens.append(err_msg)
-                        await websocket.send_json({"type": "assistant_token", "text": err_msg})
-                    finally:
-                        first_token_event.set()
-                        await token_queue.put(None)
-
-                async def queue_consumer():
-                    while True:
-                        item = await token_queue.get()
-                        if item is None:
-                            break
-                        yield item
-
-                producer_task = asyncio.create_task(llm_producer())
-                async for audio_chunk in _stream_audio_from_tokens(queue_consumer()):
-                    if tts_ttfb_ms is None:
-                        tts_ttfb_ms = round((time.perf_counter() - llm_start) * 1000, 1)
-                    collected_audio.append(audio_chunk)
-                    await websocket.send_bytes(audio_chunk)
-                await producer_task
-                await notifier_task
-
-                last_turn = {
-                    "transcript": final_transcript,
-                    "tokens": collected_tokens,
-                    "audio_chunks": collected_audio,
-                }
-
-                total_ms = round((time.perf_counter() - turn_start) * 1000, 1)
-                metrics = {
-                    "asr_ms": asr_ms,
-                    "llm_ttft_ms": llm_ttft_ms if llm_ttft_ms is not None else 0.0,
-                    "tts_ttfb_ms": tts_ttfb_ms if tts_ttfb_ms is not None else 0.0,
-                    "total_ms": total_ms,
-                }
-                print(f"[Latency] {metrics}")
-                await websocket.send_json({"type": "latency", "metrics": metrics})
-
-                await websocket.send_json({"type": "status", "value": "Idle"})
-                await websocket.send_json({"type": "done"})
+                turn_task = asyncio.create_task(answer(final_transcript, asr_ms, turn_start))
     except WebSocketDisconnect:
         pass
+    finally:
+        if deepgram is not None:
+            await deepgram.stop()
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
 
 
 async def _stream_audio_from_tokens(token_iter):
