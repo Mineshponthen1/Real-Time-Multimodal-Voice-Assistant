@@ -23,7 +23,8 @@ VOICE_ASSISTANT_ROLE = (
 )
 
 
-async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost:11434"):
+async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost:11434",
+                         deterministic=False):
     """
     Sends user_text to Ollama and yields the reply piece by piece, as the model writes it
     (real streaming: each piece arrives while the model is still writing the rest).
@@ -45,6 +46,8 @@ async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost
             system=VOICE_ASSISTANT_ROLE,
             prompt=user_text,
             stream=True,                      # ❶ send each piece the moment it is written
+            # Phase 3c replay: no randomness, so the same question gives the same answer
+            options={"temperature": 0, "seed": 42} if deterministic else None,
         )
         async for part in stream:             # ❷ a new piece arrives…
             piece = part.response

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import time
+import wave
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -17,6 +18,7 @@ from voice_engine import ask_llm_stream, text_to_speech_stream
 load_dotenv()  # reads DEEPGRAM_API_KEY from .env
 
 LATENCY_LOG = Path("logs") / "latency.jsonl"   # one line of numbers per turn (no spoken text is stored)
+RECORDINGS = Path("recordings")   # Phase 3c: saved mic audio for replay (never committed)
 
 VOICE_LEVEL = 500   # loudness (RMS of 16-bit samples) above which a 0.1 s piece counts as speech
 FIRST_PIECE_WORDS = 4   # Phase 2b: start speaking after this many words
@@ -81,6 +83,7 @@ HTML_PAGE = """
     <button id="sendBtn" onclick="sendVoiceTurn()">Send Text</button>
     <button id="micBtn" onclick="toggleMic()">Speak with Mic</button>
     <button id="replayBtn" onclick="replayLastTurn()">Replay Last Turn</button>
+    <label><input type="checkbox" id="recordBox"> Save my voice for replay (stays on this computer)</label>
   </div>
 
   <div id="log" class="box"></div>
@@ -293,7 +296,8 @@ HTML_PAGE = """
 
       micBuffer = [];
       resamplePos = 0;
-      ws.send(JSON.stringify({ type: "mic_start" }));
+      const record = document.getElementById("recordBox").checked;
+      ws.send(JSON.stringify({ type: "mic_start", record: record }));
       micOn = true;
       micBtn.textContent = "Stop Mic";
       addLog("[Mic] On. Speak, then pause: the assistant answers when you stop talking.");
@@ -463,7 +467,8 @@ async def say_only(out: Outbox, sentence: str, event: str):
     await out.send_json({"type": "done"})
 
 
-async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float, events=None):
+async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float, events=None,
+                   deterministic=False):
     """One answer: the model writes (streamed), the voice speaks each phrase (streamed),
     and every stage is timed. Returns the turn, so it can be replayed."""
     await out.send_json({"type": "status", "value": "Thinking & Speaking..."})
@@ -480,7 +485,7 @@ async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float, even
     async def llm_producer():
         nonlocal llm_ttft_ms
         try:
-            async for token in ask_llm_stream(transcript):
+            async for token in ask_llm_stream(transcript, deterministic=deterministic):
                 if llm_ttft_ms is None:
                     llm_ttft_ms = round((time.perf_counter() - llm_start) * 1000, 1)
                 collected_tokens.append(token)
@@ -580,13 +585,23 @@ async def websocket_endpoint(websocket: WebSocket):
     last_turn: dict | None = None
     turn_task: asyncio.Task | None = None
     deepgram: DeepgramSession | None = None
+    recorder = None            # Phase 3c: an open .wav file while "Save my voice" is ticked
+    replay_mode = False        # Phase 3c: replay.py is talking, so answers must repeat exactly
+
+    def stop_recording():
+        nonlocal recorder
+        if recorder is not None:
+            recorder.close()
+            print("[Replay] Recording saved.")
+            recorder = None
 
     def busy() -> bool:
         return turn_task is not None and not turn_task.done()
 
     async def answer(transcript: str, asr_ms, turn_start: float, events=None):
         nonlocal last_turn
-        last_turn = await run_turn(out, transcript, asr_ms, turn_start, events)
+        last_turn = await run_turn(out, transcript, asr_ms, turn_start, events,
+                                   deterministic=replay_mode)
 
     async def on_utterance(utterance: str, asr_ms, speech_end: float, events=None):
         nonlocal turn_task
@@ -611,6 +626,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
             # 🎤 Microphone sound (binary): pass it straight on to Deepgram
             if message.get("bytes") is not None:
+                if recorder is not None:
+                    recorder.writeframes(message["bytes"])   # Phase 3c: keep a copy for replay
                 if deepgram is not None:
                     await deepgram.send_audio(message["bytes"])
                 continue
@@ -619,6 +636,16 @@ async def websocket_endpoint(websocket: WebSocket):
             msg_type = data.get("type")
 
             if msg_type == "mic_start":
+                replay_mode = bool(data.get("replay"))
+                if data.get("record") and recorder is None:
+                    RECORDINGS.mkdir(exist_ok=True)
+                    path = RECORDINGS / time.strftime("voice-%Y%m%d-%H%M%S.wav")
+                    recorder = wave.open(str(path), "wb")
+                    recorder.setnchannels(1)
+                    recorder.setsampwidth(2)        # 16-bit
+                    recorder.setframerate(16000)    # same audio Deepgram gets
+                    print(f"[Replay] Recording your voice to {path}")
+                    await out.send_json({"type": "notice", "text": f"Recording to {path} (for replay)."})
                 if deepgram is None:
                     deepgram = DeepgramSession(out, on_utterance, on_problem)
                     try:
@@ -632,6 +659,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             if msg_type == "mic_stop":
+                stop_recording()
                 if deepgram is not None:
                     await deepgram.stop()
                     deepgram = None
@@ -665,6 +693,7 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        stop_recording()
         if deepgram is not None:
             await deepgram.stop()
         if turn_task is not None and not turn_task.done():
