@@ -13,6 +13,15 @@ ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")  
 ELEVENLABS_MODEL = "eleven_flash_v2_5"  # ElevenLabs' lowest-latency model
 _tts_client = None
 
+VOICE_ASSISTANT_ROLE = (
+    "You are a friendly voice assistant for a bank. The user is speaking to you out loud: "
+    "their speech is turned into text for you, and your reply is read aloud to them. "
+    "Reply in 1 or 2 short, natural spoken sentences. No lists, no symbols, no markdown. "
+    "You have NO access to any customer account, balance, transaction or personal data. "
+    "Never invent numbers, amounts or account details. If asked for them, say you can't "
+    "access account information and suggest the bank's app or a branch."
+)
+
 
 async def speech_to_text(audio_bytes, spoken_text="Hello, can you help me with a quick question?"):
     """
@@ -39,7 +48,8 @@ async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost
     try:
         stream = await client.generate(
             model=model,
-            prompt=f"Reply in 1 or 2 short spoken sentences: {user_text}",
+            system=VOICE_ASSISTANT_ROLE,
+            prompt=user_text,
             stream=True,                      # ❶ send each piece the moment it is written
         )
         async for part in stream:             # ❷ a new piece arrives…

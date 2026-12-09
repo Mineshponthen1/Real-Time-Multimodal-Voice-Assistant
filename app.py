@@ -1,5 +1,7 @@
+import array
 import asyncio
 import json
+import math
 import os
 import time
 
@@ -12,6 +14,17 @@ from websockets.asyncio.client import connect as ws_connect
 from voice_engine import ask_llm_stream, speech_to_text, text_to_speech_stream
 
 load_dotenv()  # reads DEEPGRAM_API_KEY from .env
+
+VOICE_LEVEL = 500   # loudness (RMS of 16-bit samples) above which a 0.1 s piece counts as speech
+
+
+def loudness(audio: bytes) -> float:
+    """How loud a piece of 16-bit audio is (root mean square). Silence is close to 0."""
+    samples = array.array("h", audio[: len(audio) - len(audio) % 2])
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
+
 
 DEEPGRAM_URL = (
     "wss://api.deepgram.com/v1/listen"
@@ -57,9 +70,17 @@ HTML_PAGE = """
 
     let audioCtx = null;
     let nextPlayTime = 0;
-    let recognition = null;
-    let isListening = false;
     let currentAssistantLine = null;
+    let liveTranscriptLine = null;   // the "hearing..." line, updated in place while you speak
+
+    // 🎤 microphone state
+    let micOn = false;
+    let micStream = null;
+    let micCtx = null;
+    let micNode = null;
+    let micBuffer = [];
+    let resamplePos = 0;            // leftover fraction carried between pieces, so no sound is lost
+    let assistantBusy = false;      // true from the first answer word until "done"
 
     function setStatus(text) {
       statusEl.textContent = "Status: " + text;
@@ -129,8 +150,15 @@ HTML_PAGE = """
       if (msg.type === "status") {
         setStatus(msg.value);
       } else if (msg.type === "transcript") {
-        addLog((msg.is_final ? "[Final User] " : "[Interim User] ") + msg.text);
+        if (!liveTranscriptLine) {
+          liveTranscriptLine = document.createElement("div");
+          logEl.appendChild(liveTranscriptLine);
+        }
+        liveTranscriptLine.textContent = (msg.is_final ? "[You] " : "[Hearing...] ") + msg.text;
+        if (msg.is_final) liveTranscriptLine = null;   // keep it, start a new line next time
+        logEl.scrollTop = logEl.scrollHeight;
       } else if (msg.type === "assistant_token") {
+        assistantBusy = true;
         appendAssistantToken(msg.text);
       } else if (msg.type === "latency") {
         currentAssistantLine = null;
@@ -144,6 +172,7 @@ HTML_PAGE = """
       } else if (msg.type === "notice") {
         addLog("[Notice] " + msg.text);
       } else if (msg.type === "done") {
+        assistantBusy = false;
         currentAssistantLine = null;
         addLog("--- Turn Complete ---");
       }
@@ -174,67 +203,89 @@ HTML_PAGE = """
       ws.send(JSON.stringify({ type: "replay_last_turn" }));
     }
 
-    function toggleMic() {
-      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!SpeechRec) {
-        addLog("SpeechRecognition is not supported in this browser. Use Send Text instead.");
-        return;
+    // 🎤 Real microphone: capture sound, turn it into 16 kHz 16-bit audio, send it to the server.
+    // The server passes it on to Deepgram, and answers when you pause.
+    const CAPTURE_CODE = "class Capture extends AudioWorkletProcessor {" +
+      " process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true; } }" +
+      " registerProcessor('capture', Capture);";
+
+    function assistantIsSpeaking() {
+      // Muted for the whole answer, and 0.6 s after the voice stops (room echo fades)
+      return assistantBusy || (audioCtx !== null && audioCtx.currentTime < nextPlayTime + 0.6);
+    }
+
+    function sendMicAudio(float32, inputRate) {
+      // 1. Shrink 48 kHz (or 44.1 kHz) microphone sound down to the 16 kHz Deepgram expects.
+      //    resamplePos carries the leftover fraction to the next piece, so the audio clock
+      //    never drifts away from real time.
+      const ratio = inputRate / 16000;
+      let pos = resamplePos;
+      while (pos + ratio <= float32.length) {
+        const from = Math.floor(pos);
+        const to = Math.floor(pos + ratio);
+        let sum = 0;
+        for (let j = from; j < to; j++) sum += float32[j];
+        micBuffer.push(sum / Math.max(1, to - from));
+        pos += ratio;
       }
-
-      unlockAudio();
-
-      if (isListening && recognition) {
-        recognition.stop();
-        return;
-      }
-
-      recognition = new SpeechRec();
-      recognition.lang = "en-US";
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
-
-      recognition.onstart = () => {
-        isListening = true;
-        micBtn.textContent = "Stop Mic";
-        setStatus("Listening to microphone...");
-      };
-
-      recognition.onresult = (event) => {
-        let interim = "";
-        let finalText = "";
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const transcript = event.results[i][0].transcript;
-          if (event.results[i].isFinal) {
-            finalText += transcript;
-          } else {
-            interim += transcript;
+      resamplePos = pos - float32.length;
+      // 2. Every 0.1 s (1,600 samples), send one piece as 16-bit numbers
+      while (micBuffer.length >= 1600) {
+        const piece = micBuffer.splice(0, 1600);
+        const int16 = new Int16Array(1600);
+        // While the assistant is talking, send silence instead, so it doesn't hear itself
+        if (!assistantIsSpeaking()) {
+          for (let i = 0; i < 1600; i++) {
+            const v = Math.max(-1, Math.min(1, piece[i]));
+            int16[i] = v < 0 ? v * 32768 : v * 32767;
           }
         }
-        if (interim) {
-          phraseEl.value = interim;
-          addLog("[Mic Interim] " + interim);
-        }
-        if (finalText.trim()) {
-          const spoken = finalText.trim();
-          phraseEl.value = spoken;
-          addLog("[Mic Final] " + spoken);
-          sendPhrase(spoken);
-        }
-      };
+        if (ws.readyState === WebSocket.OPEN) ws.send(int16.buffer);
+      }
+    }
 
-      recognition.onerror = (event) => {
-        addLog("[Mic Error] " + event.error);
-      };
+    async function startMic() {
+      if (ws.readyState !== WebSocket.OPEN) {
+        addLog("WebSocket is not connected yet.");
+        return;
+      }
+      unlockAudio();
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+      } catch (err) {
+        addLog("[Mic Error] " + err.message + " (allow microphone access, or use Send Text)");
+        return;
+      }
+      micCtx = new AudioContext();
+      const url = URL.createObjectURL(new Blob([CAPTURE_CODE], { type: "application/javascript" }));
+      await micCtx.audioWorklet.addModule(url);
+      micNode = new AudioWorkletNode(micCtx, "capture");
+      micNode.port.onmessage = (e) => sendMicAudio(e.data, micCtx.sampleRate);
+      micCtx.createMediaStreamSource(micStream).connect(micNode);
 
-      recognition.onend = () => {
-        isListening = false;
-        micBtn.textContent = "Speak with Mic";
-        if (statusEl.textContent === "Status: Listening to microphone...") {
-          setStatus("Idle");
-        }
-      };
+      micBuffer = [];
+      resamplePos = 0;
+      ws.send(JSON.stringify({ type: "mic_start" }));
+      micOn = true;
+      micBtn.textContent = "Stop Mic";
+      addLog("[Mic] On. Speak, then pause: the assistant answers when you stop talking.");
+    }
 
-      recognition.start();
+    function stopMic() {
+      micOn = false;
+      micBtn.textContent = "Speak with Mic";
+      if (micNode) micNode.port.onmessage = null;
+      if (micStream) micStream.getTracks().forEach((t) => t.stop());
+      if (micCtx) micCtx.close();
+      micStream = null; micCtx = null; micNode = null; micBuffer = [];
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "mic_stop" }));
+      addLog("[Mic] Off.");
+    }
+
+    function toggleMic() {
+      if (micOn) stopMic(); else startMic();
     }
   </script>
 </body>
@@ -281,7 +332,7 @@ class DeepgramSession:
         self.on_utterance = on_utterance
         self.conn = None
         self.reader = None
-        self.first_audio_at = None
+        self.last_voice_at = None   # server clock: when the last loud audio piece arrived
 
     async def start(self):
         key = os.getenv("DEEPGRAM_API_KEY")
@@ -291,8 +342,8 @@ class DeepgramSession:
         self.reader = asyncio.create_task(self._read())
 
     async def send_audio(self, audio: bytes):
-        if self.first_audio_at is None:
-            self.first_audio_at = time.perf_counter()   # Deepgram's clock starts at our first audio
+        if loudness(audio) > VOICE_LEVEL:
+            self.last_voice_at = time.perf_counter()     # someone is speaking right now
         await self.conn.send(audio)
 
     async def stop(self):
@@ -306,7 +357,6 @@ class DeepgramSession:
 
     async def _read(self):
         parts: list[str] = []   # confirmed pieces of the sentence so far
-        last_word_end = None    # when the last confirmed word ended (seconds since our first audio)
         try:
             async for message in self.conn:
                 data = json.loads(message)
@@ -316,22 +366,18 @@ class DeepgramSession:
                 text = alternative["transcript"]
                 if data.get("is_final") and text:
                     parts.append(text)
-                    words = alternative.get("words") or []
-                    if words:
-                        last_word_end = words[-1]["end"]
                 live = " ".join(parts + ([] if data.get("is_final") else [text])).strip()
                 if live:
                     await self.out.send_json({"type": "transcript", "text": live, "is_final": False})
                 if data.get("speech_final") and parts:
                     utterance = " ".join(parts)
                     parts = []
-                    # ASR latency = time from the end of the LAST SPOKEN WORD to Deepgram's final answer
-                    # (it includes the deliberate 300 ms pause Deepgram waits for).
-                    # Not the end of the audio segment: that includes the silence after the words.
-                    end_in_audio = last_word_end if last_word_end is not None else data["start"] + data["duration"]
-                    speech_end = self.first_audio_at + end_in_audio
-                    last_word_end = None
-                    asr_ms = round(max(0.0, time.perf_counter() - speech_end) * 1000, 1)
+                    # ASR latency, measured on ONE clock (the server's): from the moment the last
+                    # loud audio piece arrived (the speaker went quiet) to Deepgram's final text.
+                    # It includes the deliberate 300 ms pause Deepgram waits for.
+                    now = time.perf_counter()
+                    speech_end = self.last_voice_at or now
+                    asr_ms = round((now - speech_end) * 1000, 1)
                     await self.out.send_json({"type": "transcript", "text": utterance, "is_final": True})
                     await self.on_utterance(utterance, asr_ms, speech_end)
         except Exception as exc:
