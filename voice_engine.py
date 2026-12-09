@@ -23,20 +23,6 @@ VOICE_ASSISTANT_ROLE = (
 )
 
 
-async def speech_to_text(audio_bytes, spoken_text="Hello, can you help me with a quick question?"):
-    """
-    Simple speech-to-text step.
-    Simulates streaming partial text first, then the final spoken text.
-    """
-    await asyncio.sleep(0.05)
-    words = spoken_text.split()
-    half_text = " ".join(words[: max(1, len(words) // 2)])
-    yield half_text, False
-
-    await asyncio.sleep(0.05)
-    yield spoken_text, True
-
-
 async def ask_llm_stream(user_text, model="llama3.2", base_url="http://localhost:11434"):
     """
     Sends user_text to Ollama and yields the reply piece by piece, as the model writes it

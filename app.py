@@ -4,6 +4,7 @@ import json
 import math
 import os
 import time
+from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
@@ -11,11 +12,14 @@ from fastapi.responses import HTMLResponse
 from dotenv import load_dotenv
 from websockets.asyncio.client import connect as ws_connect
 
-from voice_engine import ask_llm_stream, speech_to_text, text_to_speech_stream
+from voice_engine import ask_llm_stream, text_to_speech_stream
 
 load_dotenv()  # reads DEEPGRAM_API_KEY from .env
 
+LATENCY_LOG = Path("logs") / "latency.jsonl"   # one line of numbers per turn (no spoken text is stored)
+
 VOICE_LEVEL = 500   # loudness (RMS of 16-bit samples) above which a 0.1 s piece counts as speech
+FIRST_PIECE_WORDS = 4   # Phase 2b: start speaking after this many words
 
 
 def loudness(audio: bytes) -> float:
@@ -163,11 +167,14 @@ HTML_PAGE = """
       } else if (msg.type === "latency") {
         currentAssistantLine = null;
         const m = msg.metrics;
+        const asr = m.asr_ms === null ? "n/a (typed)" : `${m.asr_ms}ms`;
         addLog(
-          `[Latency] ASR: ${m.asr_ms}ms (<200ms) | ` +
-          `LLM TTFT: ${m.llm_ttft_ms}ms (<500ms) | ` +
-          `TTS TTFB: ${m.tts_ttfb_ms}ms (<200ms) | ` +
-          `Total: ${m.total_ms}ms (<1200ms)`
+          `[Latency] ASR: ${asr} (<200ms) | ` +
+          `LLM first word: ${m.llm_ttft_ms}ms (<500ms) | ` +
+          `first phrase ready: ${m.first_phrase_ms}ms | ` +
+          `TTS first byte: ${m.tts_ttfb_ms}ms (<200ms) | ` +
+          `STOP TALKING -> FIRST SOUND: ${m.first_sound_ms}ms (<1200ms) | ` +
+          `answer fully sent: ${m.turn_complete_ms}ms`
         );
       } else if (msg.type === "notice") {
         addLog("[Notice] " + msg.text);
@@ -298,13 +305,6 @@ async def home():
     return HTMLResponse(HTML_PAGE)
 
 
-async def fake_audio_frames(count=4):
-    """Yields small dummy audio byte chunks to simulate an incoming audio stream."""
-    for _ in range(count):
-        yield b"\x00\x00" * 320
-        await asyncio.sleep(0.02)
-
-
 class Outbox:
     """Several tasks talk to the browser at once (Deepgram's transcripts, the model's words, the voice).
     This makes them take turns, so two messages never get mixed up on the line."""
@@ -401,7 +401,8 @@ async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
 
     llm_start = time.perf_counter()
     llm_ttft_ms = None
-    tts_ttfb_ms = None
+    first_sound_at = None
+    voice_timing: dict = {}   # filled in by _stream_audio_from_tokens
     collected_tokens: list[str] = []
     collected_audio: list[bytes] = []
     token_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -432,22 +433,35 @@ async def run_turn(out: Outbox, transcript: str, asr_ms, turn_start: float):
             yield item
 
     producer_task = asyncio.create_task(llm_producer())
-    async for audio_chunk in _stream_audio_from_tokens(queue_consumer()):
-        if tts_ttfb_ms is None:
-            tts_ttfb_ms = round((time.perf_counter() - llm_start) * 1000, 1)
+    async for audio_chunk in _stream_audio_from_tokens(queue_consumer(), voice_timing):
+        if first_sound_at is None:
+            first_sound_at = time.perf_counter()
         collected_audio.append(audio_chunk)
         await out.send_bytes(audio_chunk)
     await producer_task
     await notifier_task
 
-    total_ms = round((time.perf_counter() - turn_start) * 1000, 1)
+    def ms(a, b):
+        return round((b - a) * 1000, 1) if a is not None and b is not None else None
+
     metrics = {
-        "asr_ms": asr_ms,
-        "llm_ttft_ms": llm_ttft_ms if llm_ttft_ms is not None else 0.0,
-        "tts_ttfb_ms": tts_ttfb_ms if tts_ttfb_ms is not None else 0.0,
-        "total_ms": total_ms,
+        # Each stage on its own (the roadmap's budget):
+        "asr_ms": asr_ms,                                                     # you stop talking -> final text
+        "llm_ttft_ms": llm_ttft_ms,                                           # text in -> model's first word
+        "first_phrase_ms": ms(llm_start, voice_timing.get("first_phrase_sent")),  # text in -> first phrase complete
+        "tts_ttfb_ms": ms(voice_timing.get("first_phrase_sent"), first_sound_at),  # phrase sent to ElevenLabs -> its first audio
+        # What the user experiences:
+        "first_sound_ms": ms(turn_start, first_sound_at),                     # you stop talking -> first sound sent
+        "turn_complete_ms": ms(turn_start, time.perf_counter()),              # ... -> whole answer sent
     }
     print(f"[Latency] {metrics}")
+    try:
+        LATENCY_LOG.parent.mkdir(exist_ok=True)
+        with LATENCY_LOG.open("a", encoding="utf-8") as f:   # numbers only, never what was said
+            f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                "input": "typed" if asr_ms is None else "voice", **metrics}) + "\n")
+    except OSError as exc:
+        print(f"[Latency] could not write log: {exc}")
     await out.send_json({"type": "latency", "metrics": metrics})
     await out.send_json({"type": "status", "value": "Idle"})
     await out.send_json({"type": "done"})
@@ -528,21 +542,13 @@ async def websocket_endpoint(websocket: WebSocket):
                 await out.send_json({"type": "done"})
                 continue
 
-            if msg_type == "voice_turn":   # typed text (the "Send Text" button)
+            if msg_type == "voice_turn":   # typed text (the "Send Text" button): no speech, so no ASR step
                 if busy():
                     await out.send_json({"type": "notice", "text": "Still answering the last question."})
                     continue
-                turn_start = time.perf_counter()
-                spoken_text = data.get("text", "Hello!")
-                await out.send_json({"type": "status", "value": "Listening / Transcribing..."})
-                asr_start = time.perf_counter()
-                final_transcript = spoken_text
-                async for transcript_text, is_final in speech_to_text(fake_audio_frames(), spoken_text=spoken_text):
-                    await out.send_json({"type": "transcript", "text": transcript_text, "is_final": is_final})
-                    if is_final:
-                        final_transcript = transcript_text
-                asr_ms = round((time.perf_counter() - asr_start) * 1000, 1)
-                turn_task = asyncio.create_task(answer(final_transcript, asr_ms, turn_start))
+                typed = (data.get("text") or "Hello!").strip()
+                await out.send_json({"type": "transcript", "text": typed, "is_final": True})
+                turn_task = asyncio.create_task(answer(typed, None, time.perf_counter()))
     except WebSocketDisconnect:
         pass
     finally:
@@ -552,16 +558,35 @@ async def websocket_endpoint(websocket: WebSocket):
             turn_task.cancel()
 
 
-async def _stream_audio_from_tokens(token_iter):
+async def _stream_audio_from_tokens(token_iter, timing: dict):
     """Groups the model's words into phrases and turns each phrase into real speech
-    as soon as it is complete, while the model keeps writing the next one."""
+    as soon as it is complete, while the model keeps writing the next one.
+    Records in `timing` when the first phrase was handed to the voice."""
     buffer = ""
+
+    async def speak(text):
+        timing.setdefault("first_phrase_sent", time.perf_counter())
+        async for chunk in text_to_speech_stream(text):
+            yield chunk
+
+    first_piece_done = False   # Phase 2b: the very first piece is sent early
+
     async for token in token_iter:
         buffer += token
         if any(p in buffer for p in [".", "!", "?", ",", "\n"]) or len(buffer) >= 80:
-            async for chunk in text_to_speech_stream(buffer):
+            async for chunk in speak(buffer):
                 yield chunk
             buffer = ""
+            first_piece_done = True
+        elif not first_piece_done:
+            words = buffer.split()
+            # A 5th word has started, so the first 4 are surely complete.
+            if len(words) >= FIRST_PIECE_WORDS + 1:
+                first_piece = " ".join(words[:FIRST_PIECE_WORDS])
+                buffer = " " + " ".join(words[FIRST_PIECE_WORDS:])
+                async for chunk in speak(first_piece):
+                    yield chunk
+                first_piece_done = True
     if buffer.strip():
-        async for chunk in text_to_speech_stream(buffer):
+        async for chunk in speak(buffer):
             yield chunk
